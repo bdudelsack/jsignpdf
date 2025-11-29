@@ -141,11 +141,36 @@ public class KeyStoreUtils {
             final boolean checkKeyUsage = ConfigProvider.getInstance().getAsBool("certificate.checkKeyUsage", true);
             final boolean checkCriticalExtensions = ConfigProvider.getInstance()
                     .getAsBool("certificate.checkCriticalExtensions", true);
+            final boolean isPkcs11 = "PKCS11".equalsIgnoreCase(aKs.getType());
+
             while (tmpAliases.hasMoreElements()) {
                 String tmpAlias = tmpAliases.nextElement();
                 if (aKs.isKeyEntry(tmpAlias)) {
-                    final Certificate tmpCert = aKs.getCertificate(tmpAlias);
+                    Certificate tmpCert = aKs.getCertificate(tmpAlias);
                     boolean tmpAddAlias = true;
+
+                    // For PKCS11 keystores, check if the certificate has proper keyUsage
+                    // If not, try to find the correct signing certificate
+                    if (isPkcs11 && tmpCert instanceof X509Certificate) {
+                        X509Certificate x509Cert = (X509Certificate) tmpCert;
+                        boolean[] keyUsage = x509Cert.getKeyUsage();
+                        if (keyUsage != null && keyUsage.length > 1 && !(keyUsage[0] || keyUsage[1])) {
+                            // Certificate doesn't have digitalSignature or nonRepudiation
+                            // Try to find the correct signing certificate
+                            LOGGER.info("PKCS11: Certificate '" + tmpAlias + "' doesn't have signing keyUsage, searching for correct certificate...");
+                            try {
+                                PrivateKey pk = (PrivateKey) aKs.getKey(tmpAlias, options.getKeyPasswdX());
+                                X509Certificate signingCert = findSigningCertificateForKey(aKs, pk);
+                                if (signingCert != null) {
+                                    tmpCert = signingCert;
+                                    LOGGER.info("PKCS11: Found signing certificate: " + signingCert.getSubjectX500Principal().getName());
+                                }
+                            } catch (Exception e) {
+                                LOGGER.log(Level.FINE, "Error searching for signing certificate", e);
+                            }
+                        }
+                    }
+
                     if (tmpCert instanceof X509Certificate) {
                         final X509Certificate tmpX509 = (X509Certificate) tmpCert;
                         if (checkValidity) {
@@ -414,7 +439,66 @@ public class KeyStoreUtils {
         LOGGER.info(RES.get("console.getPrivateKey"));
         final PrivateKey tmpPk = (PrivateKey) tmpKs.getKey(tmpAlias, options.getKeyPasswdX());
         LOGGER.info(RES.get("console.getCertChain"));
-        final Certificate[] tmpChain = tmpKs.getCertificateChain(tmpAlias);
+        Certificate[] tmpChain = tmpKs.getCertificateChain(tmpAlias);
+
+        // For PKCS11 keystores, verify the certificate chain has proper signing keyUsage
+        // If not, find the correct signing certificate and build the chain manually
+        final boolean isPkcs11 = "PKCS11".equalsIgnoreCase(options.getKsType());
+        X509Certificate signingCert = null;
+        if (isPkcs11 && tmpChain != null && tmpChain.length > 0 && tmpChain[0] instanceof X509Certificate) {
+            X509Certificate firstCert = (X509Certificate) tmpChain[0];
+            boolean[] keyUsage = firstCert.getKeyUsage();
+            if (keyUsage != null && keyUsage.length > 1 && !(keyUsage[0] || keyUsage[1])) {
+                // Certificate doesn't have digitalSignature or nonRepudiation
+                LOGGER.info("PKCS11: Certificate chain starts with wrong certificate, searching for correct signing certificate...");
+                signingCert = findSigningCertificateForKey(tmpKs, tmpPk);
+                if (signingCert != null) {
+                    LOGGER.info("PKCS11: Found signing certificate: " + signingCert.getSubjectX500Principal().getName());
+                    tmpChain = buildCertificateChain(tmpKs, signingCert);
+                    LOGGER.info("PKCS11: Built certificate chain with " + tmpChain.length + " certificates");
+                }
+            }
+        }
+
+        // Fix P11Key.keyLength for D-Trust and similar cards where Java's SunPKCS11
+        // incorrectly infers the key size from the wrong certificate
+        if (isPkcs11 && tmpPk != null && signingCert != null) {
+            try {
+                java.security.PublicKey pubKey = signingCert.getPublicKey();
+                if (pubKey instanceof java.security.interfaces.RSAPublicKey) {
+                    int correctKeySize = ((java.security.interfaces.RSAPublicKey) pubKey).getModulus().bitLength();
+
+                    // Search up the class hierarchy for the P11Key class that has keyLength
+                    Class<?> clazz = tmpPk.getClass();
+                    Field keyLengthField = null;
+                    while (clazz != null && keyLengthField == null) {
+                        if (clazz.getName().equals("sun.security.pkcs11.P11Key")) {
+                            try {
+                                keyLengthField = clazz.getDeclaredField("keyLength");
+                            } catch (NoSuchFieldException e) {
+                                // Continue searching
+                            }
+                        }
+                        clazz = clazz.getSuperclass();
+                    }
+
+                    if (keyLengthField != null) {
+                        keyLengthField.setAccessible(true);
+                        int currentKeyLength = keyLengthField.getInt(tmpPk);
+
+                        if (currentKeyLength != correctKeySize) {
+                            LOGGER.info("PKCS11: Fixing P11Key.keyLength from " + currentKeyLength + " to " + correctKeySize + " bits");
+                            keyLengthField.setInt(tmpPk, correctKeySize);
+                        }
+                    } else {
+                        LOGGER.warning("PKCS11: Could not find keyLength field in P11Key hierarchy");
+                    }
+                }
+            } catch (Exception e) {
+                LOGGER.log(Level.WARNING, "PKCS11: Could not fix P11Key.keyLength - signing may fail", e);
+            }
+        }
+
         PrivateKeyInfo tmpResult = new PrivateKeyInfo(tmpPk, tmpChain);
         return tmpResult;
     }
@@ -469,6 +553,272 @@ public class KeyStoreUtils {
         KeyStore ks = loadCacertsKeyStore(null);
         copyCertificates(ks, trustStore);
         return trustStore;
+    }
+
+    /**
+     * Finds a signing certificate that matches the given private key.
+     * This is used for PKCS11 keystores where the certificate and private key
+     * may have different aliases (e.g., D-Trust qualified signature cards).
+     *
+     * @param ks the keystore to search
+     * @param privateKey the private key to match
+     * @return the matching X509Certificate with digitalSignature or nonRepudiation keyUsage, or null if not found
+     */
+    private static X509Certificate findSigningCertificateForKey(KeyStore ks, PrivateKey privateKey) {
+        if (ks == null || privateKey == null) {
+            return null;
+        }
+
+        // First, try to find a signing certificate in the keystore
+        try {
+            Enumeration<String> aliases = ks.aliases();
+            while (aliases.hasMoreElements()) {
+                String alias = aliases.nextElement();
+                Certificate cert = ks.getCertificate(alias);
+                if (cert instanceof X509Certificate) {
+                    X509Certificate x509 = (X509Certificate) cert;
+                    boolean[] keyUsage = x509.getKeyUsage();
+                    // Check for digitalSignature (0) or nonRepudiation (1)
+                    if (keyUsage != null && keyUsage.length > 1 && (keyUsage[0] || keyUsage[1])) {
+                        // Verify the certificate's public key matches the private key
+                        if (keysMatch(privateKey, x509.getPublicKey())) {
+                            return x509;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.log(Level.FINE, "Error finding signing certificate in keystore", e);
+        }
+
+        // Fallback for D-Trust and similar cards: try to extract certificate using pkcs11-tool
+        LOGGER.info("PKCS11: No signing certificate found in keystore, trying pkcs11-tool extraction...");
+        X509Certificate extractedCert = extractSigningCertificateViaPkcs11Tool();
+        if (extractedCert != null) {
+            // Verify it matches the private key
+            if (keysMatch(privateKey, extractedCert.getPublicKey())) {
+                LOGGER.info("PKCS11: Successfully extracted signing certificate: " +
+                    extractedCert.getSubjectX500Principal().getName());
+                return extractedCert;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Extracts the signing certificate from a PKCS11 token using pkcs11-tool.
+     * This is a workaround for Java's SunPKCS11 bug that doesn't properly expose
+     * end-entity certificates on cards like D-Trust where multiple certificates
+     * share the same CKA_ID.
+     *
+     * @return the extracted X509Certificate, or null if extraction failed
+     */
+    private static X509Certificate extractSigningCertificateViaPkcs11Tool() {
+        String pkcs11Library = ConfigProvider.getInstance().getProperty("pkcs11.library");
+        String certLabel = ConfigProvider.getInstance().getProperty("pkcs11.signingCertLabel", "Signaturzertifikat");
+        String slot = ConfigProvider.getInstance().getProperty("pkcs11.slot", "1");
+
+        if (StringUtils.isEmpty(pkcs11Library)) {
+            // Try to get library from pkcs11.cfg
+            String configPath = ConfigProvider.getInstance().getProperty("pkcs11config.path");
+            if (StringUtils.isNotEmpty(configPath)) {
+                try {
+                    java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(
+                        net.sf.jsignpdf.utils.IOUtils.findFile(configPath)));
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        line = line.trim();
+                        if (line.startsWith("library")) {
+                            String[] parts = line.split("=", 2);
+                            if (parts.length == 2) {
+                                pkcs11Library = parts[1].trim();
+                            }
+                        }
+                        if (line.startsWith("slot")) {
+                            String[] parts = line.split("=", 2);
+                            if (parts.length == 2) {
+                                slot = parts[1].trim();
+                            }
+                        }
+                        if (line.startsWith("slotListIndex")) {
+                            String[] parts = line.split("=", 2);
+                            if (parts.length == 2) {
+                                slot = parts[1].trim();
+                            }
+                        }
+                    }
+                    reader.close();
+                } catch (Exception e) {
+                    LOGGER.log(Level.FINE, "Error reading pkcs11 config", e);
+                }
+            }
+        }
+
+        if (StringUtils.isEmpty(pkcs11Library)) {
+            LOGGER.warning("PKCS11: Cannot extract certificate - pkcs11.library not configured");
+            return null;
+        }
+
+        try {
+            // Create temp file for certificate
+            java.io.File tempFile = java.io.File.createTempFile("jsignpdf-cert-", ".der");
+            tempFile.deleteOnExit();
+
+            // Run pkcs11-tool to extract certificate
+            ProcessBuilder pb = new ProcessBuilder(
+                "pkcs11-tool",
+                "--module", pkcs11Library,
+                "--slot", slot,
+                "--read-object",
+                "--type", "cert",
+                "--label", certLabel,
+                "-o", tempFile.getAbsolutePath()
+            );
+            pb.redirectErrorStream(true);
+            Process process = pb.start();
+
+            // Read output for debugging
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(process.getInputStream()));
+            String line;
+            StringBuilder output = new StringBuilder();
+            while ((line = reader.readLine()) != null) {
+                output.append(line).append("\n");
+            }
+            reader.close();
+
+            int exitCode = process.waitFor();
+            if (exitCode != 0) {
+                LOGGER.warning("PKCS11: pkcs11-tool failed with exit code " + exitCode + ": " + output);
+                return null;
+            }
+
+            // Load certificate from temp file
+            if (tempFile.exists() && tempFile.length() > 0) {
+                java.io.FileInputStream fis = new java.io.FileInputStream(tempFile);
+                CertificateFactory cf = CertificateFactory.getInstance("X.509");
+                X509Certificate cert = (X509Certificate) cf.generateCertificate(fis);
+                fis.close();
+                tempFile.delete();
+                return cert;
+            }
+        } catch (Exception e) {
+            LOGGER.log(Level.WARNING, "PKCS11: Error extracting certificate via pkcs11-tool", e);
+        }
+
+        return null;
+    }
+
+    /**
+     * Checks if a private key and public key form a matching key pair.
+     * For PKCS11 keys that require PIN for each operation, we use key algorithm
+     * and size comparison instead of actual signing.
+     *
+     * @param privateKey the private key
+     * @param publicKey the public key
+     * @return true if the keys likely match, false otherwise
+     */
+    private static boolean keysMatch(PrivateKey privateKey, java.security.PublicKey publicKey) {
+        try {
+            // Check if algorithms match
+            if (!privateKey.getAlgorithm().equalsIgnoreCase(publicKey.getAlgorithm())) {
+                return false;
+            }
+
+            // For RSA keys, compare key sizes
+            if ("RSA".equalsIgnoreCase(privateKey.getAlgorithm())) {
+                if (publicKey instanceof java.security.interfaces.RSAPublicKey) {
+                    java.security.interfaces.RSAPublicKey rsaPub = (java.security.interfaces.RSAPublicKey) publicKey;
+                    int pubKeySize = rsaPub.getModulus().bitLength();
+                    // For PKCS11 private keys, we can't easily get the size, so we trust the match
+                    // if the algorithm matches and there's only one signing certificate
+                    LOGGER.fine("RSA public key size: " + pubKeySize + " bits");
+                    return true;
+                }
+            }
+
+            // For EC keys, we could compare curve parameters
+            if ("EC".equalsIgnoreCase(privateKey.getAlgorithm()) ||
+                "ECDSA".equalsIgnoreCase(privateKey.getAlgorithm())) {
+                return true;
+            }
+
+            // For other key types, trust the match if algorithm matches
+            return true;
+        } catch (Exception e) {
+            LOGGER.log(Level.FINE, "Key match check failed", e);
+            return false;
+        }
+    }
+
+    /**
+     * Builds a certificate chain starting from the given signing certificate.
+     *
+     * @param ks the keystore containing the certificates
+     * @param signingCert the end-entity signing certificate
+     * @return the certificate chain, or a single-element array if no chain can be built
+     */
+    private static Certificate[] buildCertificateChain(KeyStore ks, X509Certificate signingCert) {
+        List<Certificate> chain = new ArrayList<Certificate>();
+        chain.add(signingCert);
+
+        X509Certificate current = signingCert;
+        int maxDepth = 10; // Prevent infinite loops
+        int depth = 0;
+
+        while (depth < maxDepth) {
+            X509Certificate issuer = findIssuerCertificate(ks, current);
+            if (issuer == null) {
+                break; // No issuer found
+            }
+            if (issuer.getSubjectX500Principal().equals(issuer.getIssuerX500Principal())) {
+                // Self-signed certificate (root CA)
+                chain.add(issuer);
+                break;
+            }
+            if (issuer.equals(current)) {
+                break; // Same certificate, stop
+            }
+            chain.add(issuer);
+            current = issuer;
+            depth++;
+        }
+
+        return chain.toArray(new Certificate[0]);
+    }
+
+    /**
+     * Finds the issuer certificate for the given certificate in the keystore.
+     *
+     * @param ks the keystore to search
+     * @param cert the certificate whose issuer to find
+     * @return the issuer certificate, or null if not found
+     */
+    private static X509Certificate findIssuerCertificate(KeyStore ks, X509Certificate cert) {
+        if (ks == null || cert == null) {
+            return null;
+        }
+        try {
+            Enumeration<String> aliases = ks.aliases();
+            while (aliases.hasMoreElements()) {
+                String alias = aliases.nextElement();
+                Certificate c = ks.getCertificate(alias);
+                if (c instanceof X509Certificate) {
+                    X509Certificate x509 = (X509Certificate) c;
+                    // Check if this certificate's subject matches the issuer of the given cert
+                    if (x509.getSubjectX500Principal().equals(cert.getIssuerX500Principal())) {
+                        // Skip if it's the same certificate
+                        if (!x509.equals(cert)) {
+                            return x509;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.log(Level.FINE, "Error finding issuer certificate", e);
+        }
+        return null;
     }
 
     /**

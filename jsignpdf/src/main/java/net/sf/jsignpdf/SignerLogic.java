@@ -44,6 +44,8 @@ import java.io.InputStream;
 import java.net.Proxy;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
+import java.security.Provider;
+import java.security.Security;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
@@ -360,7 +362,20 @@ public class SignerLogic implements Runnable {
             exc.put(PdfName.CONTENTS, new Integer(contentEstimated * 2 + 2));
             sap.preClose(exc);
 
+            // For PKCS11 keystores with qualified signature keys (e.g., D-Trust), perform
+            // CKU_CONTEXT_SPECIFIC login before signing because these keys have CKA_ALWAYS_AUTHENTICATE set
             String provider = PKCS11Utils.getProviderNameForKeystoreType(options.getKsType());
+            if ("PKCS11".equalsIgnoreCase(options.getKsType()) && provider != null) {
+                Provider pkcs11Provider = Security.getProvider(provider);
+                final char[] pin = options.getKeyPasswdX();
+                try {
+                    LOGGER.fine("PKCS11: Performing CKU_CONTEXT_SPECIFIC login for qualified signature key");
+                    performContextSpecificLogin(pkcs11Provider, pin);
+                    LOGGER.info("PKCS11: Context-specific authentication successful");
+                } catch (Exception e) {
+                    LOGGER.log(Level.FINE, "PKCS11: Context-specific login not required or failed", e);
+                }
+            }
             PdfPKCS7 sgn = new PdfPKCS7(key, chain, crlInfo.getCrls(), hashAlgorithm.getAlgorithmName(), provider, false);
             InputStream data = sap.getRangeStream();
             final MessageDigest messageDigest = MessageDigest.getInstance(hashAlgorithm.getAlgorithmName());
@@ -493,6 +508,57 @@ public class SignerLogic implements Runnable {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Performs CKU_CONTEXT_SPECIFIC login for PKCS11 keys that have CKA_ALWAYS_AUTHENTICATE set.
+     * This is required for qualified electronic signature (QES) keys like D-Trust cards.
+     *
+     * @param provider the PKCS11 provider
+     * @param pin the PIN to authenticate with
+     * @throws Exception if login fails
+     */
+    private void performContextSpecificLogin(Provider provider, char[] pin) throws Exception {
+        // PKCS11 constant for context-specific login
+        final long CKU_CONTEXT_SPECIFIC = 2L;
+
+        // Access the Token from the provider using reflection
+        java.lang.reflect.Field tokenField = provider.getClass().getDeclaredField("token");
+        tokenField.setAccessible(true);
+        Object token = tokenField.get(provider);
+
+        // Get the PKCS11 wrapper from the token
+        java.lang.reflect.Field p11Field = token.getClass().getDeclaredField("p11");
+        p11Field.setAccessible(true);
+        Object pkcs11 = p11Field.get(token);
+
+        // Get a session from the token
+        java.lang.reflect.Method getObjSessionMethod = token.getClass().getDeclaredMethod("getObjSession");
+        getObjSessionMethod.setAccessible(true);
+        Object session = getObjSessionMethod.invoke(token);
+
+        try {
+            // Get the session ID
+            java.lang.reflect.Field idField = session.getClass().getDeclaredField("id");
+            idField.setAccessible(true);
+            long sessionId = idField.getLong(session);
+
+            // Call C_Login with CKU_CONTEXT_SPECIFIC
+            java.lang.reflect.Method cLoginMethod = pkcs11.getClass().getDeclaredMethod("C_Login",
+                long.class, long.class, char[].class);
+            cLoginMethod.setAccessible(true);
+            cLoginMethod.invoke(pkcs11, sessionId, CKU_CONTEXT_SPECIFIC, pin);
+        } finally {
+            // Release the session
+            try {
+                java.lang.reflect.Method releaseMethod = token.getClass().getDeclaredMethod("releaseSession",
+                    session.getClass());
+                releaseMethod.setAccessible(true);
+                releaseMethod.invoke(token, session);
+            } catch (Exception e) {
+                LOGGER.log(Level.FINE, "Failed to release PKCS11 session", e);
+            }
+        }
     }
 
 }
